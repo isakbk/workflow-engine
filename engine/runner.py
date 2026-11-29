@@ -1,3 +1,4 @@
+
 from django.utils import timezone
 import time
 
@@ -22,7 +23,7 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
     # 2. Get TaskRuns
     task_runs = run.task_runs.all()
 
-    # 3. Build graph
+    # 3. Build graph from TaskRuns
     graph = {
         task.name: task.depends_on
         for task in task_runs
@@ -31,15 +32,49 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
     # 4. Get execution order
     order = topological_sort(graph)
 
-    # 5. Execute tasks
+    # 5. Execute tasks in dependency order
     for name in order:
 
         task_run = task_runs.get(name=name)
 
-        # PENDING → QUEUED
+        # STEP A: Check upstream dependencies
+        failed_upstream = None
+
+        for dependency in task_run.depends_on:
+
+            upstream = task_runs.filter(
+                name=dependency
+            ).first()
+
+            # Unknown dependency: ignore
+            if upstream is None:
+                continue
+
+            # First upstream that did not succeed
+            if upstream.status != "SUCCESS":
+                failed_upstream = dependency
+                break
+
+        # STEP B: Skip if upstream did not succeed
+        if failed_upstream is not None:
+
+            task_run.error = (
+                f"Skipped: upstream task "
+                f"'{failed_upstream}' did not succeed."
+            )
+
+            task_run.save()
+
+            set_status(task_run, "SKIPPED", now=now)
+
+            refresh_run_status(run, now=now)
+
+            continue
+
+        # STEP C: PENDING -> QUEUED
         set_status(task_run, "QUEUED", now=now)
 
-        # QUEUED → RUNNING
+        # STEP D: QUEUED -> RUNNING
         task_run.attempt += 1
         task_run.worker_id = "sequential-runner"
 
@@ -47,22 +82,21 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
 
         task_run.save()
 
-        # Update Run
         refresh_run_status(run, now=now)
 
         attempt_started = now()
 
         try:
-            # Execute
+            # STEP E: Execute task
             executor = get_executor(task_run.fn)
 
             result = executor(task_run, sleep=sleep)
 
-            # Save output
+            # STEP F: Save output
             task_run.output = result
             task_run.save()
 
-            # Create SUCCESS Attempt
+            # STEP G: Create SUCCESS Attempt
             Attempt.objects.create(
                 task_run=task_run,
                 number=task_run.attempt,
@@ -77,7 +111,7 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
 
         except Exception as error:
 
-            # Save error
+            # STEP H: Save error
             task_run.error = str(error)
             task_run.save()
 
@@ -95,9 +129,11 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
             set_status(task_run, "FAILED", now=now)
             set_status(task_run, "DEAD", now=now)
 
-            break
+            # Do NOT break.
+            # Independent tasks must continue.
 
-        # Refresh after SUCCESS or DEAD
+        # STEP I: Refresh after SUCCESS or DEAD
         refresh_run_status(run, now=now)
 
+    # 6. Final Run status
     return refresh_run_status(run, now=now)
