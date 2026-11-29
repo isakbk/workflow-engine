@@ -1,12 +1,14 @@
 
-from datetime import timedelta
-from django.utils import timezone
 import time
+from datetime import timedelta
 
+from django.utils import timezone
+
+from engine.models import Attempt
 from engine.graph import topological_sort
 from engine.state import set_status, refresh_run_status
 from engine.executors import get_executor
-from engine.models import Attempt
+from engine.idempotency import execute_once
 
 
 class RunNotRunnable(ValueError):
@@ -21,121 +23,127 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
             f"Run is {run.status}, expected PENDING."
         )
 
-    # 2. Get TaskRuns
-    task_runs = run.task_runs.all()
+    # 2. Build dependency graph from TaskRuns
+    task_runs = list(run.task_runs.all())
 
-    # 3. Build dependency graph
     graph = {
-        task.name: task.depends_on
-        for task in task_runs
+        task_run.name: task_run.depends_on
+        for task_run in task_runs
     }
 
-    # 4. Topological order
     order = topological_sort(graph)
 
-    # 5. Execute tasks
-    for name in order:
+    # 3. Map task names to TaskRun objects
+    task_map = {
+        task_run.name: task_run
+        for task_run in task_runs
+    }
 
-        task_run = task_runs.get(name=name)
+    # 4. Execute tasks in dependency order
+    for task_name in order:
 
-        # STEP A: Check upstream dependencies
-        failed_upstream = None
+        task_run = task_map[task_name]
 
-        for dependency in task_run.depends_on:
+        # 5. Check upstream dependencies
+        blocked_by = None
 
-            upstream = task_runs.filter(
-                name=dependency
-            ).first()
+        for dependency_name in task_run.depends_on:
 
-            if upstream is None:
+            dependency = task_map.get(dependency_name)
+
+            # Ignore missing dependency names
+            if dependency is None:
                 continue
 
-            if upstream.status != "SUCCESS":
-                failed_upstream = dependency
+            if dependency.status != "SUCCESS":
+                blocked_by = dependency_name
                 break
 
-        # STEP B: Skip blocked task
-        if failed_upstream is not None:
+        # 6. Skip task if an upstream task did not succeed
+        if blocked_by is not None:
 
             task_run.error = (
                 f"Skipped: upstream task "
-                f"'{failed_upstream}' did not succeed."
+                f"'{blocked_by}' did not succeed."
             )
-            task_run.save()
+            task_run.save(update_fields=["error"])
 
             set_status(task_run, "SKIPPED", now=now)
-            refresh_run_status(run, now=now)
 
+            refresh_run_status(run, now=now)
             continue
 
-        # STEP C: Retry loop
+        # 7. Retry loop
         while task_run.attempt < task_run.max_attempts:
 
-            # Clear previous retry time
+            # Clear previous retry schedule
             task_run.next_retry_at = None
-            task_run.save()
+            task_run.save(update_fields=["next_retry_at"])
 
-            # PENDING/RETRYING -> QUEUED
+            # PENDING or RETRYING -> QUEUED
             set_status(task_run, "QUEUED", now=now)
 
-            # QUEUED -> RUNNING
+            # Increment attempt
             task_run.attempt += 1
             task_run.worker_id = "sequential-runner"
 
+            # QUEUED -> RUNNING
             set_status(task_run, "RUNNING", now=now)
-            task_run.save()
 
-            refresh_run_status(run, now=now)
+            task_run.save()
 
             attempt_started = now()
 
             try:
-                # Execute task
-                executor = get_executor(task_run.fn)
-                result = executor(task_run, sleep=sleep)
+                # 8. Execute through idempotency layer
+                def func():
+                    executor = get_executor(task_run.fn)
+                    return executor(task_run, sleep=sleep)
 
-                # Success
+                result = execute_once(task_run, func)
+
+                # 9. Success
                 task_run.output = result
                 task_run.error = ""
                 task_run.next_retry_at = None
                 task_run.save()
 
-                # Create SUCCESS Attempt
                 Attempt.objects.create(
                     task_run=task_run,
                     number=task_run.attempt,
                     status="SUCCESS",
-                    worker_id="sequential-runner",
+                    worker_id=task_run.worker_id,
                     started_at=attempt_started,
                     finished_at=now(),
-                    error=""
+                    error="",
                 )
 
                 set_status(task_run, "SUCCESS", now=now)
 
-                # Stop retrying
+                refresh_run_status(run, now=now)
+
+                # No more retries needed
                 break
 
-            except Exception as error:
+            except Exception as exc:
 
-                # Save failure
-                task_run.error = str(error)
-                task_run.save()
+                # 10. Failed attempt
+                task_run.error = str(exc)
+                task_run.save(update_fields=["error"])
 
-                # Create FAILED Attempt
                 Attempt.objects.create(
                     task_run=task_run,
                     number=task_run.attempt,
                     status="FAILED",
-                    worker_id="sequential-runner",
+                    worker_id=task_run.worker_id,
                     started_at=attempt_started,
                     finished_at=now(),
-                    error=str(error)
+                    error=str(exc),
                 )
 
                 set_status(task_run, "FAILED", now=now)
 
-                # Check remaining attempts
+                # 11. Retry if attempts remain
                 if task_run.attempt < task_run.max_attempts:
 
                     delay = 2 ** (task_run.attempt - 1)
@@ -143,26 +151,26 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
                     task_run.next_retry_at = (
                         now() + timedelta(seconds=delay)
                     )
-                    task_run.save()
+                    task_run.save(
+                        update_fields=["next_retry_at"]
+                    )
 
-                    # FAILED -> RETRYING
                     set_status(task_run, "RETRYING", now=now)
 
                     refresh_run_status(run, now=now)
 
-                    # Wait before next attempt
                     sleep(delay)
 
                     # Continue retry loop
+                    continue
 
-                else:
-                    # No attempts remaining
-                    set_status(task_run, "DEAD", now=now)
+                # 12. No attempts remaining
+                set_status(task_run, "DEAD", now=now)
 
-                    break
+                refresh_run_status(run, now=now)
 
-        # Refresh after task completes
-        refresh_run_status(run, now=now)
+                # Exit this task's retry loop, not the outer task loop
+                break
 
-    # 6. Final Run status
+    # 13. Return final Run status
     return refresh_run_status(run, now=now)

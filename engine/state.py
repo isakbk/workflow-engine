@@ -76,10 +76,11 @@ def refresh_run_status(run, now=timezone.now):
     else:
         new_status = "RUNNING"
 
+    old_status = run.status
     run.status = new_status
 
-    # Set started_at
-    if new_status == "RUNNING" and run.started_at is None:
+    # Set started_at when transitioning out of PENDING
+    if old_status == "PENDING" and new_status != "PENDING" and run.started_at is None:
         run.started_at = now()
 
     # Set finished_at
