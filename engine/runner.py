@@ -92,6 +92,8 @@ def run_workflow(run, now=timezone.now, sleep=time.sleep):
 
             task_run.save()
 
+            refresh_run_status(run, now=now)
+
             attempt_started = now()
 
             try:
