@@ -4,6 +4,7 @@ from engine.models import Workflow, Run
 from engine.serializers import WorkflowSerializer, RunListSerializer, RunDetailSerializer
 from django.shortcuts import get_object_or_404
 from rest_framework import status
+from django.db import transaction
 
 from engine.services import create_run, cancel_run, RunNotAllowed
 
@@ -103,7 +104,14 @@ class CreateRunView(APIView):
             ],
         }
 
+        # Schedule execution after transaction commits
+        transaction.on_commit(lambda: self._dispatch_run(run.id))
+
         return Response(response_data, status=status.HTTP_201_CREATED)
+    
+    def _dispatch_run(self, run_id):
+        from engine.tasks import execute_workflow_run
+        execute_workflow_run.delay(run_id)
 
 
 class RunListView(APIView):
