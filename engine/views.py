@@ -1,13 +1,11 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from engine.models import Workflow
-from engine.serializers import WorkflowSerializer
+from engine.models import Workflow, Run
+from engine.serializers import WorkflowSerializer, RunListSerializer, RunDetailSerializer
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 
-
-from engine.models import Workflow
-from engine.services import create_run, RunNotAllowed
+from engine.services import create_run, cancel_run, RunNotAllowed
 
 
 class HealthCheckView(APIView):
@@ -106,3 +104,53 @@ class CreateRunView(APIView):
         }
 
         return Response(response_data, status=status.HTTP_201_CREATED)
+
+
+class RunListView(APIView):
+    VALID_STATUSES = ["PENDING", "RUNNING", "SUCCESS", "FAILED", "CANCELLED"]
+    
+    def get(self, request):
+        queryset = Run.objects.select_related('workflow').all().order_by('-id')
+        
+        status_filter = request.query_params.get('status')
+        if status_filter:
+            if status_filter not in self.VALID_STATUSES:
+                return Response({"status": ["Invalid status."]}, status=400)
+            queryset = queryset.filter(status=status_filter)
+        
+        serializer = RunListSerializer(queryset, many=True)
+        return Response(serializer.data)
+    
+    def post(self, request):
+        return Response(status=405)
+
+
+class RunDetailView(APIView):
+    def get(self, request, id):
+        run = get_object_or_404(Run.objects.select_related('workflow').prefetch_related('task_runs__attempts'), id=id)
+        serializer = RunDetailSerializer(run)
+        return Response(serializer.data)
+    
+    def put(self, request, id):
+        return Response(status=405)
+    
+    def patch(self, request, id):
+        return Response(status=405)
+    
+    def delete(self, request, id):
+        return Response(status=405)
+
+
+class CancelRunView(APIView):
+    def post(self, request, id):
+        run = get_object_or_404(Run.objects.select_related('workflow').prefetch_related('task_runs__attempts'), id=id)
+        
+        try:
+            cancel_run(run)
+            serializer = RunDetailSerializer(run)
+            return Response(serializer.data, status=200)
+        except RunNotAllowed as e:
+            return Response({"detail": str(e)}, status=400)
+    
+    def get(self, request, id):
+        return Response(status=405)
