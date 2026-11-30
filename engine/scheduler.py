@@ -97,6 +97,14 @@ def schedule_run(run, now=None, dispatch=None):
         from django.utils import timezone
         now = timezone.now
     
+    # Capture old status before any changes
+    old_status = run.status
+    
+    # Set started_at when transitioning out of PENDING for the first time
+    if old_status == "PENDING" and run.started_at is None:
+        run.started_at = now()
+        run.save(update_fields=["started_at"])
+    
     # Step 1: Skip blocked tasks
     skip_blocked_task_runs(run, now=now)
     
