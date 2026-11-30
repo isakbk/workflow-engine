@@ -97,14 +97,6 @@ def schedule_run(run, now=None, dispatch=None):
         from django.utils import timezone
         now = timezone.now
     
-    # Capture old status before any changes
-    old_status = run.status
-    
-    # Set started_at when transitioning out of PENDING for the first time
-    if old_status == "PENDING" and run.started_at is None:
-        run.started_at = now()
-        run.save(update_fields=["started_at"])
-    
     # Step 1: Skip blocked tasks
     skip_blocked_task_runs(run, now=now)
     
@@ -116,12 +108,12 @@ def schedule_run(run, now=None, dispatch=None):
         set_status(task_run, "QUEUED", now=now)
         queued_ids.append(task_run.id)
     
-    # Step 3: Dispatch if callback provided
+    # Step 3: Refresh run status
+    refresh_run_status(run, now=now)
+    
+    # Step 4: Dispatch if callback provided
     if dispatch:
         for task_run_id in queued_ids:
             dispatch(task_run_id)
-    
-    # Step 4: Refresh run status
-    refresh_run_status(run, now=now)
     
     return queued_ids
